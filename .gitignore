@@ -1,0 +1,38 @@
+# Python
+*.py[cod]
+__pycache__/
+*.so
+*.egg
+*.egg-info/
+dist/
+build/
+.eggs/
+*.manifest
+*.spec
+
+/doc
+/sample-code-vlg-cbm
+annotations/
+concept_files
+# PyTorch
+*.pt
+*.pth
+*.pth.tar
+*.ckpt
+*.tar
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Logs
+logs/
+*.log
+
+# Environment
+.env
+.venv/
+venv/
+ENV/
+
+# Misc
+.DS_Store

@@ -1,29 +1,32 @@
 # -----------------
 # DATASET ROOTS
 # -----------------
-cifar_10_root = '/home/zbc/datasets/cifar10'
-cifar_100_root = '/home/zbc/datasets/cifar100'
-cub_root = '/disk/scratch_fast/bingchen/ssb/cub/'
-aircraft_root = '/data/user-data/fgvc/aircraft/fgvc-aircraft-2013b'
+cifar_10_root = '/data/GPC/datasets/cifar10'
+cifar_100_root = '/data/GPC/datasets/cifar100'
+cub_root = '/data/GPC/datasets/cub/'
+aircraft_root = '/data/GPC/datasets/fgvc-aircraft-2013b'
 
-inat_mini_root = '/data/zbc-data/inat/'
-domainnet_root = '/data/zbc-data/domainnet/'
-color_symbol_root = '/home/zbc/universal-category-discovery/dsprites-dataset/color_symbol/'
+inat_mini_root = '/data/GPC/datasets/inat/'
+domainnet_root = '/data/GPC/datasets/domainnet/'
+color_symbol_root = '/data/GPC/datasets/color_symbol/'
 
 # not supported yet
-herbarium_dataroot = '/work/sagar/datasets/herbarium_19/'
-imagenet_root = '/data/user-data/imagenet'
+herbarium_dataroot = '/data/GPC/datasets/herbarium_19/'
+imagenet_root = '/data/GPC/datasets/imagenet'
 
 # OSR Split dir
-osr_split_dir = '/afs/inf.ed.ac.uk/user/s23/s2329503/GPC-shared/data/ssb_splits/'
+osr_split_dir = '/data/GPC/data/ssb_splits/'
 
 # -----------------
 # OTHER PATHS
 # -----------------
-dino_pretrain_path = '/disk/scratch_fast/bingchen/cache_root/torch/hub/checkpoints/dino_vitbase16_pretrain.pth'
-mae_inat_pretrain_path = '/home/zbc/mae/output_dir_inat_mini/ep400/checkpoint-399.pth'
-feature_extract_dir = '/home/zbc/universal-category-discovery/ext_features'     # Extract features to this directory
-exp_root = '/home/zbc/universal-category-discovery/dev_outputs/inat_mini/'          # All logs and checkpoints will be saved here
+# DINO pretrained weights - will be auto-downloaded by torch hub
+# Default location: ~/.cache/torch/hub/checkpoints/dino_vitbase16_pretrain.pth
+dino_pretrain_path = None  # Set to None to use torch hub auto-download
+
+mae_inat_pretrain_path = '/data/GPC/pretrained/mae_inat_checkpoint.pth'
+feature_extract_dir = '/data/GPC/ext_features'     # Extract features to this directory
+exp_root = '/data/GPC/exp_outputs/'                # All logs and checkpoints will be saved here
 
 
 # -----------------
@@ -79,7 +82,7 @@ _C.DATASETS = CN()
 # List of the dataset names for training, as present in paths_catalog.py
 _C.DATASETS.NAMES = ('market1501')
 # Root PATH to the dataset
-_C.DATASETS.DATA_PATH = '/home/zbc/data/market1501/'
+_C.DATASETS.DATA_PATH = '/data/GPC/datasets/'
 # PATH to train set
 _C.DATASETS.TRAIN_PATH = 'bounding_box_train'
 # PATH to query set

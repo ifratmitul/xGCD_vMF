@@ -1,0 +1,160 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: gpc-cifar10
+  namespace: longweiwangusd
+spec:
+  template:
+    spec:
+      containers:
+      - name: gpc-container
+        image: continuumio/anaconda3:latest
+        command: ["/bin/bash"]
+        args:
+          - "-c"
+          - |
+            set -e
+
+            # GPU Verification
+            echo "=========================================="
+            echo "Verifying GPU availability..."
+            echo "=========================================="
+            sleep 5
+            nvidia-smi || (echo "ERROR: GPU not accessible!" && exit 1)
+
+            export CUDA_DEVICE_ORDER=PCI_BUS_ID
+            export CUDA_VISIBLE_DEVICES=0
+
+            cd /data/GPC
+
+            # Setup environment
+            echo "=========================================="
+            echo "Setting up GPC environment..."
+            echo "=========================================="
+
+            # Initialize conda
+            source /opt/conda/etc/profile.d/conda.sh
+
+            echo "Running env-setup.sh..."
+            bash env-setup.sh
+            echo "Environment setup completed via env-setup.sh"
+
+            # Activate GPC environment
+            conda activate GPC
+
+            # Verify installations
+            echo "Verifying installations..."
+            python -c "import torch; assert torch.cuda.is_available(), 'CUDA not available!'; print(f'PyTorch {torch.__version__} with CUDA {torch.version.cuda}')"
+            python -c "import timm; print(f'timm: {timm.__version__}')"
+            python -c "import sklearn; print(f'scikit-learn: {sklearn.__version__}')"
+            python -c "import torch; print(f'GPU: {torch.cuda.get_device_name(0)}')"
+
+            # Create directories
+            mkdir -p datasets saved_models exp_outputs
+
+            # ============================================================
+            # GPC EXPERIMENT: CIFAR-10 (Generalized Category Discovery)
+            # ============================================================
+
+            DATASET="cifar10"
+
+            echo ""
+            echo "=========================================="
+            echo "GPC: Training on CIFAR-10"
+            echo "=========================================="
+            echo ""
+
+            # ============================================================
+            # TRAIN GPC (EM-like framework with GMM + PCL)
+            # ============================================================
+
+            echo "----------------------------------------"
+            echo "Training GPC Model"
+            echo "----------------------------------------"
+            echo "Parameters:"
+            echo "  - Dataset: $DATASET"
+            echo "  - Backbone: ViT-B/16 (DINO pretrained)"
+            echo "  - Epochs: 200"
+            echo "  - Batch size: 128"
+            echo "  - Learning rate: 0.1 (cosine annealing)"
+            echo "  - PCL enabled: True"
+            echo "  - Semi-supervised K-means: True"
+            echo ""
+
+            python -m methods.contrastive_training.gmm_sm \
+                --dataset_name 'cifar10' \
+                --batch_size 128 \
+                --grad_from_block 11 \
+                --epochs 200 \
+                --base_model vit_dino \
+                --num_workers 4 \
+                --use_sskmeans 'True' \
+                --sup_con_weight 0.35 \
+                --weight_decay 5e-5 \
+                --contrast_unlabel_only 'False' \
+                --prop_train_labels 0.5 \
+                --transform 'imagenet' \
+                --lr 0.1 \
+                --print_freq 10 \
+                --eval_funcs 'v2' \
+                --exp_root /data/GPC/exp_outputs \
+                --enable_pcl True \
+                --warmup_epochs 5 \
+                --exp_name cifar10_gpc
+
+            echo ""
+            echo "GPC Training completed!"
+            echo ""
+
+            # ============================================================
+            # SUMMARY
+            # ============================================================
+
+            echo "=========================================="
+            echo "GPC TRAINING COMPLETED!"
+            echo "=========================================="
+            echo ""
+            echo "Configuration:"
+            echo "  - Dataset: $DATASET"
+            echo "  - Backbone: ViT-B/16 (DINO pretrained, 768-dim)"
+            echo "  - Method: GMM with Split/Merge + PCL"
+            echo "  - Known classes: 5, Novel classes: 5"
+            echo ""
+            echo "Outputs:"
+            echo "  - Experiment logs: /data/GPC/exp_outputs/"
+            echo "  - Model checkpoints: saved in exp_outputs"
+            echo ""
+
+            # List generated files
+            echo "Generated experiment directories:"
+            ls -la exp_outputs/ 2>/dev/null || echo "  No experiment outputs found"
+            echo ""
+
+            echo "=========================================="
+            echo "Job finished!"
+            echo "=========================================="
+
+        volumeMounts:
+        - name: data-storage
+          mountPath: /data
+        - name: dshm
+          mountPath: /dev/shm
+        resources:
+          requests:
+            memory: "32Gi"
+            cpu: "4"
+            nvidia.com/rtxa6000: 1
+          limits:
+            memory: "32Gi"
+            cpu: "4"
+            nvidia.com/rtxa6000: 1
+      volumes:
+      - name: data-storage
+        persistentVolumeClaim:
+          claimName: vindr-cxr-pvc
+      - name: dshm
+        emptyDir:
+          medium: Memory
+          sizeLimit: "16Gi"
+      restartPolicy: Never
+  backoffLimit: 0

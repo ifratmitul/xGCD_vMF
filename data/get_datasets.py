@@ -6,9 +6,10 @@ from data.stanford_cars import get_scars_datasets
 from data.imagenet import get_imagenet_100_datasets, get_imagenet_ucd_100_datasets
 from data.cub import get_cub_datasets, get_cub_universal_datasets
 from data.fgvc_aircraft import get_aircraft_datasets
-from data.inat_mini import get_inat_universal_datasets
-from data.domainnet import get_domainnet_universal_datasets
-from data.color_symbol import get_color_symbol_universal_datasets
+# These datasets are not included in the repository
+# from data.inat_mini import get_inat_universal_datasets
+# from data.domainnet import get_domainnet_universal_datasets
+# from data.color_symbol import get_color_symbol_universal_datasets
 
 from data.cifar import subsample_classes as subsample_dataset_cifar
 from data.herbarium_19 import subsample_classes as subsample_dataset_herb
@@ -45,13 +46,13 @@ get_dataset_funcs = {
     'cub_ucd': get_cub_universal_datasets,
     'aircraft': get_aircraft_datasets,
     'scars': get_scars_datasets,
-    'inat_mini': get_inat_universal_datasets,
-    'domainnet': get_domainnet_universal_datasets,
-    'color_symbol': get_color_symbol_universal_datasets,
+    # 'inat_mini': get_inat_universal_datasets,
+    # 'domainnet': get_domainnet_universal_datasets,
+    # 'color_symbol': get_color_symbol_universal_datasets,
 }
 
 
-customize_datasets = ['inat_mini', 'cifar100_ucd', 'cub_ucd', 'domainnet', 'imagenet_100_ucd', 'imagenet_100_ncd', 'color_symbol']
+customize_datasets = ['cifar100_ucd', 'cub_ucd', 'imagenet_100_ucd', 'imagenet_100_ncd']
 
 def get_datasets(dataset_name, train_transform, test_transform, args):
 

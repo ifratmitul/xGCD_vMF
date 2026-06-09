@@ -749,9 +749,17 @@ if __name__ == "__main__":
 
         model = vits.__dict__[args.model_arch]()
 
-        state_dict = torch.load(pretrain_path, map_location='cpu')
-        if args.use_mae:
-            state_dict = state_dict['model']
+        # Load pretrained weights
+        if pretrain_path is None:
+            # Auto-download DINO weights from torch hub
+            args.logger.info('Downloading DINO ViT-B/16 weights from torch hub...')
+            dino_model = torch.hub.load('facebookresearch/dino:main', 'dino_vitb16', pretrained=True)
+            state_dict = dino_model.state_dict()
+            args.logger.info('DINO weights downloaded successfully!')
+        else:
+            state_dict = torch.load(pretrain_path, map_location='cpu')
+            if args.use_mae:
+                state_dict = state_dict['model']
         msg = model.load_state_dict(state_dict, strict=False)
         args.logger.info(msg)
 
