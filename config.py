@@ -28,6 +28,22 @@ mae_inat_pretrain_path = '/data/GPC/pretrained/mae_inat_checkpoint.pth'
 feature_extract_dir = '/data/GPC/ext_features'     # Extract features to this directory
 exp_root = '/data/GPC/exp_outputs/'                # All logs and checkpoints will be saved here
 
+# -----------------
+# xGCD: CONCEPTS / CBL (Stage 1)
+# -----------------
+# Concept vocabulary files (LLM-generated, VLG-CBM). Repo-relative by default.
+concept_files_dir = 'data/concept_files'
+# Grounding-DINO annotation root: expects <annotation_dir>/<dataset>_<split>/{idx}.json
+annotation_dir = 'data/annotations'
+# Per-dataset concept-set file (the kept vocabulary union; count-filtered at build time)
+concept_set_paths = {
+    'cifar10': 'data/concept_files/cifar10_filtered.txt',
+    'cifar100': 'data/concept_files/cifar100_filtered.txt',
+    'cub': 'data/concept_files/cub_filtered.txt',
+}
+# Where Stage-1 CBL checkpoints (cbl.pt) + concepts.txt are written
+cbl_save_dir = '/data/GPC/cbl_outputs'
+
 
 # -----------------
 # YACS Configs
