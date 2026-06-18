@@ -151,6 +151,9 @@ def main():
     p.add_argument('--image_size', type=int, default=224)
     p.add_argument('--crop_pct', type=float, default=0.875)
     p.add_argument('--seed', type=int, default=0)
+    p.add_argument('--exp_name', type=str, default=None,
+                   help='If set, output dir is <cbl_save_dir>/<dataset>_cbl_<exp_name> (deterministic, '
+                        'so Stage 2 can reference it). Otherwise a timestamp is used.')
     p.add_argument('--device', type=str, default='cuda' if torch.cuda.is_available() else 'cpu')
     args = p.parse_args()
 
@@ -159,8 +162,8 @@ def main():
     device = args.device
     print(args)
 
-    save_dir = os.path.join(cbl_save_dir,
-                            f"{args.dataset_name}_cbl_{datetime.datetime.now():%Y%m%d_%H%M%S}")
+    tag = args.exp_name if args.exp_name else f"{datetime.datetime.now():%Y%m%d_%H%M%S}"
+    save_dir = os.path.join(cbl_save_dir, f"{args.dataset_name}_cbl_{tag}")
     os.makedirs(save_dir, exist_ok=True)
     with open(os.path.join(save_dir, 'args.txt'), 'w') as f:
         json.dump(vars(args), f, indent=2)

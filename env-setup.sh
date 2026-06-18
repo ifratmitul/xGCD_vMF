@@ -33,7 +33,7 @@ conda run -n GPC python -c "import torch; print(f'PyTorch: {torch.__version__}')
 conda run -n GPC python -c "import torchvision; print(f'torchvision: {torchvision.__version__}')"
 conda run -n GPC python -c "import numpy; print(f'NumPy: {numpy.__version__}')"
 conda run -n GPC python -c "import sklearn; print(f'scikit-learn: {sklearn.__version__}')"
-conda run -n GPC python -c "import timm; print(f'timm: {timm.__version__}')"
+conda run -n GPC python -c "import scipy; print(f'scipy: {scipy.__version__}')"
 conda run -n GPC python -c "import loguru; print(f'loguru: available')"
 conda run -n GPC python -c "import yacs; print(f'yacs: available')"
 conda run -n GPC python -c "from PIL import Image; print(f'Pillow: available')"

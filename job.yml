@@ -1,7 +1,7 @@
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: gpc-cifar10
+  name: xgcd-cifar10
   namespace: longweiwangusd
 spec:
   template:
@@ -45,7 +45,7 @@ spec:
             # Verify installations
             echo "Verifying installations..."
             python -c "import torch; assert torch.cuda.is_available(), 'CUDA not available!'; print(f'PyTorch {torch.__version__} with CUDA {torch.version.cuda}')"
-            python -c "import timm; print(f'timm: {timm.__version__}')"
+            python -c "import scipy; print(f'scipy: {scipy.__version__}')"
             python -c "import sklearn; print(f'scikit-learn: {sklearn.__version__}')"
             python -c "import torch; print(f'GPU: {torch.cuda.get_device_name(0)}')"
 
@@ -53,86 +53,75 @@ spec:
             mkdir -p datasets saved_models exp_outputs
 
             # ============================================================
-            # GPC EXPERIMENT: CIFAR-10 (Generalized Category Discovery)
+            # xGCD EXPERIMENT: CIFAR-10 (explainable GCD in concept space)
+            # Two stages: (1) CBL pre-training -> (2) GCD with vMF in concept space.
             # ============================================================
 
             DATASET="cifar10"
+            EXP_NAME="v1"
+            CBL_SAVE_DIR="/data/GPC/cbl_outputs"          # must match config.cbl_save_dir
+            CBL_DIR="$CBL_SAVE_DIR/${DATASET}_cbl_${EXP_NAME}"
+
+            # Set SMOKE=1 in the job to do a fast 2-epoch integration run first.
+            SMOKE="${SMOKE:-0}"
+            if [ "$SMOKE" = "1" ]; then
+                STAGE1_EPOCHS=2; STAGE2_EPOCHS=2; WARMUP=1
+            else
+                STAGE1_EPOCHS=20; STAGE2_EPOCHS=200; WARMUP=20
+            fi
+            CONF_THR=0.10
+
+            mkdir -p "$CBL_SAVE_DIR"
 
             echo ""
             echo "=========================================="
-            echo "GPC: Training on CIFAR-10"
+            echo "xGCD: $DATASET (exp=$EXP_NAME, smoke=$SMOKE)"
+            echo "  Stage1 epochs=$STAGE1_EPOCHS | Stage2 epochs=$STAGE2_EPOCHS"
             echo "=========================================="
-            echo ""
 
-            # ============================================================
-            # TRAIN GPC (EM-like framework with GMM + PCL)
-            # ============================================================
+            # ------------------------------------------------------------
+            # Stage 1 — CBL pre-training (skip if its cbl.pt already exists)
+            # ------------------------------------------------------------
+            if [ -f "$CBL_DIR/cbl.pt" ]; then
+                echo "--- Stage 1: CBL already exists at $CBL_DIR -> skipping to Stage 2 ---"
+            else
+                echo "--- Stage 1: CBL pre-training ($STAGE1_EPOCHS epochs) ---"
+                python -m methods.cbl_pretraining.train_cbl \
+                    --dataset_name "$DATASET" \
+                    --exp_name "$EXP_NAME" \
+                    --cbl_epochs "$STAGE1_EPOCHS" \
+                    --confidence_threshold "$CONF_THR" \
+                    --num_hidden 1
+            fi
 
-            echo "----------------------------------------"
-            echo "Training GPC Model"
-            echo "----------------------------------------"
-            echo "Parameters:"
-            echo "  - Dataset: $DATASET"
-            echo "  - Backbone: ViT-B/16 (DINO pretrained)"
-            echo "  - Epochs: 200"
-            echo "  - Batch size: 128"
-            echo "  - Learning rate: 0.1 (cosine annealing)"
-            echo "  - PCL enabled: True"
-            echo "  - Semi-supervised K-means: True"
-            echo ""
+            # Guard: Stage 2 needs the Stage-1 artifacts.
+            if [ ! -f "$CBL_DIR/cbl.pt" ] || [ ! -f "$CBL_DIR/concepts.txt" ]; then
+                echo "ERROR: Stage 1 outputs missing in $CBL_DIR (cbl.pt / concepts.txt). Aborting."
+                exit 1
+            fi
 
-            python -m methods.contrastive_training.gmm_sm \
-                --dataset_name 'cifar10' \
-                --batch_size 128 \
-                --grad_from_block 11 \
-                --epochs 200 \
-                --base_model vit_dino \
-                --num_workers 4 \
-                --use_sskmeans 'True' \
-                --sup_con_weight 0.35 \
-                --weight_decay 5e-5 \
-                --contrast_unlabel_only 'False' \
-                --prop_train_labels 0.5 \
-                --transform 'imagenet' \
-                --lr 0.1 \
-                --print_freq 10 \
-                --eval_funcs 'v2' \
-                --exp_root /data/GPC/exp_outputs \
-                --enable_pcl True \
-                --warmup_epochs 5 \
-                --exp_name cifar10_gpc
+            # ------------------------------------------------------------
+            # Stage 2 — GCD in concept space (vMF E-step + L_CL + λ(t)L_PCL + αL_fidelity)
+            # ------------------------------------------------------------
+            echo "--- Stage 2: xGCD training ($STAGE2_EPOCHS epochs), CBL=$CBL_DIR ---"
+            python -m methods.contrastive_training.train_xgcd \
+                --dataset_name "$DATASET" \
+                --cbl_dir "$CBL_DIR" \
+                --epochs "$STAGE2_EPOCHS" \
+                --warmup_epochs "$WARMUP" \
+                --confidence_threshold "$CONF_THR" \
+                --exp_name "xgcd_${EXP_NAME}" \
+                --eval_funcs v2
 
             echo ""
-            echo "GPC Training completed!"
-            echo ""
-
-            # ============================================================
-            # SUMMARY
-            # ============================================================
-
             echo "=========================================="
-            echo "GPC TRAINING COMPLETED!"
+            echo "xGCD PIPELINE COMPLETED!"
+            echo "  Known classes: 5, Novel classes: 5 (K=10 fixed)"
+            echo "  Stage-1 CBL: $CBL_DIR"
+            echo "  Stage-2 logs/ckpts: /data/GPC/exp_outputs/"
             echo "=========================================="
-            echo ""
-            echo "Configuration:"
-            echo "  - Dataset: $DATASET"
-            echo "  - Backbone: ViT-B/16 (DINO pretrained, 768-dim)"
-            echo "  - Method: GMM with Split/Merge + PCL"
-            echo "  - Known classes: 5, Novel classes: 5"
-            echo ""
-            echo "Outputs:"
-            echo "  - Experiment logs: /data/GPC/exp_outputs/"
-            echo "  - Model checkpoints: saved in exp_outputs"
-            echo ""
-
-            # List generated files
-            echo "Generated experiment directories:"
             ls -la exp_outputs/ 2>/dev/null || echo "  No experiment outputs found"
-            echo ""
-
-            echo "=========================================="
             echo "Job finished!"
-            echo "=========================================="
 
         volumeMounts:
         - name: data-storage
