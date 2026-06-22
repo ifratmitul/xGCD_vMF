@@ -23,6 +23,7 @@ Run:
 """
 import argparse
 import os
+import random
 
 import numpy as np
 import torch
@@ -32,17 +33,20 @@ from torch.optim import SGD, lr_scheduler
 from torch.utils.data import DataLoader
 
 from models.backbone import ViTBackbone
-from models.cbl import ConceptLayer
+from models.cbl import ConceptLayer, ConceptModel
 from data.augmentations import get_transform
 from data.get_datasets import get_datasets, get_class_splits
 from data.concept_annotations import read_concepts, build_concept_matrix
 
 from project_utils import vmf
+from project_utils.diagnostics import concept_health, grad_norm
+from project_utils.gpu_utils import maybe_data_parallel
 from project_utils.feature_utils import extract_features
 from project_utils.concept_loss import get_cbl_loss
 from project_utils.loss_utils import info_nce_logits, ContrastiveLearningViewGenerator
 from project_utils.cluster_and_log_utils import log_accs_from_preds
 from project_utils.general_utils import init_experiment, get_mean_lr, str2bool, accuracy
+from project_utils.wandb_utils import add_wandb_args, init_wandb, wandb_log, wandb_finish
 from project_utils.cluster_utils import AverageMeter
 from config import dino_pretrain_path, annotation_dir
 
@@ -50,19 +54,22 @@ from config import dino_pretrain_path, annotation_dir
 # --------------------------------------------------------------------------- #
 # Concept activations
 # --------------------------------------------------------------------------- #
-def concept_model(backbone, cbl, normalize=True):
-    """Callable image-batch -> concept representation (normalized c_hat or sigmoid c)."""
+def concept_model(model, normalize=True):
+    """Callable image-batch -> concept representation (normalized c_hat or sigmoid c).
+
+    `model` is the ConceptModel (or its DataParallel wrapper) returning concept logits;
+    sigmoid + L2-normalisation run on the gathered output, on the primary device."""
     def f(x):
-        c = torch.sigmoid(cbl(backbone(x)))
+        c = torch.sigmoid(model(x))
         return F.normalize(c, dim=1) if normalize else c
     return f
 
 
 @torch.no_grad()
-def get_concept_activations(backbone, cbl, loader, device, desc):
+def get_concept_activations(model, loader, device, desc):
     """Normalized concept activations c_hat for a whole loader (eval mode)."""
-    backbone.eval(); cbl.eval()
-    feats, labels, uq = extract_features(concept_model(backbone, cbl, normalize=True),
+    model.eval()
+    feats, labels, uq = extract_features(concept_model(model, normalize=True),
                                          loader, device, normalize=False, desc=desc)
     return feats, labels, uq
 
@@ -70,14 +77,14 @@ def get_concept_activations(backbone, cbl, loader, device, desc):
 # --------------------------------------------------------------------------- #
 # E-step: fit the semi-supervised vMF mixture
 # --------------------------------------------------------------------------- #
-def e_step(backbone, cbl, pcl_loader, K_l, K_n, n_full, args, device, generator):
+def e_step(model, pcl_loader, K_l, K_n, n_full, args, device, generator):
     """Fit the vMF mixture on all train concept activations.
 
     Returns mu/kappa/pi and `assign_by_uq`: a tensor indexed by ORIGINAL uq_idx giving each
     image's cluster (labelled-known images pinned to their class). The O(B) lookup replaces
     GPC's O(B*N) per-batch index remap.
     """
-    acts, plabels, all_uq = get_concept_activations(backbone, cbl, pcl_loader, device, "E-step acts")
+    acts, plabels, all_uq = get_concept_activations(model, pcl_loader, device, "E-step acts")
     labeled_length = len(pcl_loader.dataset.labelled_dataset)
     mask_lab = torch.arange(len(acts)) < labeled_length
 
@@ -85,16 +92,26 @@ def e_step(backbone, cbl, pcl_loader, K_l, K_n, n_full, args, device, generator)
                   K_l, K_n, n_iters=args.vmf_iters, init_kappa=args.init_kappa,
                   novel_init=args.novel_init, generator=generator)
     mu, kappa, pi, assign = fit["mu"], fit["kappa"], fit["pi"], fit["assign"]
+    diag = vmf.diagnostics(fit, K_l)
+
+    # how many unlabelled images landed in each NOVEL component (population balance)
+    novel_assign = assign[~mask_lab.to(device)]
+    novel_pop = torch.bincount(novel_assign, minlength=K_l + K_n)[K_l:].float()
+    diag["vmf/novel_pop_min"] = float(novel_pop.min())
+    diag["vmf/novel_pop_max"] = float(novel_pop.max())
 
     assign_by_uq = torch.full((n_full,), -1, dtype=torch.long, device=device)
     assign_by_uq[all_uq.to(device)] = assign.to(device)
-    return F.normalize(mu, dim=1), kappa, pi, assign_by_uq
+    return F.normalize(mu, dim=1), kappa, pi, assign_by_uq, diag
 
 
 # --------------------------------------------------------------------------- #
 # Training
 # --------------------------------------------------------------------------- #
-def train(backbone, cbl, train_loader, test_loader, pcl_loader, oi_matrix, K_l, K_n, args):
+def train(model, backbone, cbl, train_loader, test_loader, pcl_loader, oi_matrix, K_l, K_n, args):
+    """`model` = ConceptModel (maybe DataParallel) used for all forward passes; `backbone`
+    and `cbl` are the raw sub-modules, used for the dual-LR optimizer, grad-norms and
+    checkpointing (their params are shared with `model`, with or without the DP wrapper)."""
     device = args.device
     K = K_l + K_n
 
@@ -116,19 +133,22 @@ def train(backbone, cbl, train_loader, test_loader, pcl_loader, oi_matrix, K_l, 
     best_all = 0.0
     for epoch in range(args.epochs):
         # ---------------- E-step ----------------
-        mu, kappa, pi, assign_by_uq = e_step(
-            backbone, cbl, pcl_loader, K_l, K_n, n_full, args, device, generator)
+        mu, kappa, pi, assign_by_uq, vmf_diag = e_step(
+            model, pcl_loader, K_l, K_n, n_full, args, device, generator)
 
         lambda_t = min(1.0, epoch / max(1, args.warmup_epochs))   # PCL warmup (Eq. 20)
 
         # ---------------- M-step ----------------
-        backbone.train(); cbl.train()
+        model.train()
         loss_rec, cl_rec, pcl_rec, fid_rec = (AverageMeter() for _ in range(4))
         proto_acc_rec = AverageMeter()
+        bb_gn_rec, cbl_gn_rec = AverageMeter(), AverageMeter()
+        health_recs = {}
         for images, class_labels, uq_idxs, mask_lab in train_loader:
             images = torch.cat(images, dim=0).to(device)          # [2B, ...]
-            logits_all = cbl(backbone(images))                    # [2B, C]
-            chat_all = F.normalize(torch.sigmoid(logits_all), dim=1)
+            logits_all = model(images)                            # [2B, C] (DataParallel-gathered)
+            probs_all = torch.sigmoid(logits_all)
+            chat_all = F.normalize(probs_all, dim=1)
 
             # L_CL : InfoNCE on concept activations (Eq. 17)
             cl_logits, cl_labels = info_nce_logits(chat_all, args, device=device)
@@ -148,22 +168,52 @@ def train(backbone, cbl, train_loader, test_loader, pcl_loader, oi_matrix, K_l, 
 
             loss = loss_cl + lambda_t * loss_pcl + args.alpha * loss_fid
 
-            optimizer.zero_grad(); loss.backward(); optimizer.step()
+            # fail-fast: stop on a non-finite loss so the cause is found, not trained through
+            if not torch.isfinite(loss):
+                raise RuntimeError(
+                    f"[Stage2 epoch {epoch}] non-finite loss "
+                    f"(CL={loss_cl.item()}, PCL={loss_pcl.item()}, fid={loss_fid.item()}); "
+                    f"kappa[{vmf_diag['vmf/kappa_min']:.1f},{vmf_diag['vmf/kappa_max']:.1f}], "
+                    f"rbar_max={vmf_diag['vmf/rbar_max']:.3f}, "
+                    f"proto_cos_max={vmf_diag['vmf/proto_offdiag_cos_max']:.3f} — "
+                    f"investigate (kappa blow-up / prototype collapse / inputs).")
+
+            optimizer.zero_grad(); loss.backward()
+            bb_gn_rec.update(grad_norm(bb_params))
+            cbl_gn_rec.update(grad_norm(list(cbl.parameters())))
+            optimizer.step()
+
             loss_rec.update(loss.item(), class_labels.size(0))
             cl_rec.update(loss_cl.item()); pcl_rec.update(loss_pcl.item()); fid_rec.update(loss_fid.item())
+            for kk, vv in concept_health(probs_all.detach()).items():
+                health_recs.setdefault(kk, AverageMeter()).update(vv)
 
         scheduler.step()
         args.logger.info(
             f"Epoch {epoch} | loss {loss_rec.avg:.4f} | CL {cl_rec.avg:.4f} | "
             f"PCL {pcl_rec.avg:.4f} (lambda {lambda_t:.2f}) | fid {fid_rec.avg:.4f} | "
-            f"proto_acc {proto_acc_rec.avg:.3f} | kappa[{kappa.min():.0f},{kappa.max():.0f}]")
+            f"proto_acc {proto_acc_rec.avg:.3f} | "
+            f"kappa[{vmf_diag['vmf/kappa_min']:.0f},{vmf_diag['vmf/kappa_max']:.0f}] "
+            f"empty_novel={vmf_diag['vmf/empty_novel_components']:.0f} "
+            f"proto_cos_max={vmf_diag['vmf/proto_offdiag_cos_max']:.2f} "
+            f"gn[bb={bb_gn_rec.avg:.2f},cbl={cbl_gn_rec.avg:.2f}]")
 
         # ---------------- Eval ----------------
-        all_acc, old_acc, new_acc = evaluate(backbone, cbl, test_loader, mu, kappa, pi, args, epoch)
+        all_acc, old_acc, new_acc = evaluate(model, test_loader, mu, kappa, pi, args, epoch)
         args.logger.info(f"Test ACC: All {all_acc:.4f} | Old {old_acc:.4f} | New {new_acc:.4f}")
         args.writer.add_scalar("Loss", loss_rec.avg, epoch)
         args.writer.add_scalars("Test_ACC", {"All": all_acc, "Old": old_acc, "New": new_acc}, epoch)
         args.writer.add_scalar("LR", get_mean_lr(optimizer), epoch)
+        log_dict = {
+            "train/loss": loss_rec.avg, "train/CL": cl_rec.avg, "train/PCL": pcl_rec.avg,
+            "train/fidelity": fid_rec.avg, "train/lambda": lambda_t,
+            "train/proto_acc": proto_acc_rec.avg, "train/lr": get_mean_lr(optimizer),
+            "train/grad_norm_backbone": bb_gn_rec.avg, "train/grad_norm_cbl": cbl_gn_rec.avg,
+            "test/acc_all": all_acc, "test/acc_old": old_acc, "test/acc_new": new_acc,
+        }
+        log_dict.update(vmf_diag)
+        log_dict.update({kk: m.avg for kk, m in health_recs.items()})
+        wandb_log(args, log_dict, step=epoch)
 
         torch.save({"backbone": backbone.state_dict(), "cbl": cbl.state_dict()}, args.model_path)
         if all_acc > best_all:
@@ -174,8 +224,8 @@ def train(backbone, cbl, train_loader, test_loader, pcl_loader, oi_matrix, K_l, 
 
 
 @torch.no_grad()
-def evaluate(backbone, cbl, test_loader, mu, kappa, pi, args, epoch):
-    acts, labels, _ = get_concept_activations(backbone, cbl, test_loader, args.device, "Eval acts")
+def evaluate(model, test_loader, mu, kappa, pi, args, epoch):
+    acts, labels, _ = get_concept_activations(model, test_loader, args.device, "Eval acts")
     preds, _ = vmf.assign(acts.to(args.device), mu, kappa, pi)
     preds = preds.cpu().numpy()
     labels = labels.numpy()
@@ -219,12 +269,14 @@ def main():
     # misc
     p.add_argument("--eval_funcs", nargs="+", default=["v2"])
     p.add_argument("--transform", type=str, default="imagenet")
-    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--seed", type=int, default=42)
     p.add_argument("--exp_name", type=str, default="xgcd")
     p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
+    add_wandb_args(p)
     args = p.parse_args()
 
-    torch.manual_seed(args.seed); np.random.seed(args.seed)
+    random.seed(args.seed); np.random.seed(args.seed)
+    torch.manual_seed(args.seed); torch.cuda.manual_seed_all(args.seed)
     args = get_class_splits(args)
     args.image_size = 224                       # ViT input (overrides cifar 32)
     args.interpolation, args.crop_pct = 3, 0.875
@@ -235,6 +287,7 @@ def main():
     K_n = K - K_l
     init_experiment(args, runner_name=["xgcd"])
     args.num_labeled_classes = K_l
+    init_wandb(args, run_name=args.exp_name)
 
     # ---- backbone (last block trainable) + Stage-1 CBL (trainable, low LR) ----
     backbone = ViTBackbone("vit_base", 16, pretrain_path=dino_pretrain_path,
@@ -244,6 +297,10 @@ def main():
     assert cbl.out_features == len(concepts), \
         f"CBL out_features {cbl.out_features} != #concepts {len(concepts)}"
     args.logger.info(f"Loaded CBL (C={len(concepts)}); K_l={K_l}, K_n={K_n}, K={K}")
+
+    # combined backbone+CBL forward, auto-wrapped in DataParallel when >1 GPU is visible.
+    # `backbone`/`cbl` keep their identity (shared params) for the dual-LR optimizer + saving.
+    model = maybe_data_parallel(ConceptModel(backbone, cbl), args.logger)
 
     # ---- data ----
     train_tf, test_tf = get_transform(args.transform, image_size=args.image_size, args=args)
@@ -271,7 +328,8 @@ def main():
                                      args.confidence_threshold, desc="o_i [train]")
     args.logger.info(f"o_i matrix: {tuple(oi_matrix.shape)}")
 
-    train(backbone, cbl, train_loader, test_loader, pcl_loader, oi_matrix, K_l, K_n, args)
+    train(model, backbone, cbl, train_loader, test_loader, pcl_loader, oi_matrix, K_l, K_n, args)
+    wandb_finish(args)
 
 
 if __name__ == "__main__":

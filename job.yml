@@ -23,13 +23,16 @@ spec:
             nvidia-smi || (echo "ERROR: GPU not accessible!" && exit 1)
 
             export CUDA_DEVICE_ORDER=PCI_BUS_ID
-            export CUDA_VISIBLE_DEVICES=0
+            # Leave CUDA_VISIBLE_DEVICES unset so the code sees ALL GPUs allocated below
+            # (resources.limits) and auto-uses nn.DataParallel when >1. To pin a single
+            # GPU, uncomment the next line.
+            # export CUDA_VISIBLE_DEVICES=0
 
-            cd /data/GPC
+            cd /data/xGPC-VMF
 
             # Setup environment
             echo "=========================================="
-            echo "Setting up GPC environment..."
+            echo "Setting up xGCD-VMF environment..."
             echo "=========================================="
 
             # Initialize conda
@@ -39,18 +42,19 @@ spec:
             bash env-setup.sh
             echo "Environment setup completed via env-setup.sh"
 
-            # Activate GPC environment
-            conda activate GPC
+            # Activate xGCD-VMF environment
+            conda activate xGCD-VMF
 
             # Verify installations
             echo "Verifying installations..."
             python -c "import torch; assert torch.cuda.is_available(), 'CUDA not available!'; print(f'PyTorch {torch.__version__} with CUDA {torch.version.cuda}')"
             python -c "import scipy; print(f'scipy: {scipy.__version__}')"
             python -c "import sklearn; print(f'scikit-learn: {sklearn.__version__}')"
+            python -c "import wandb; print(f'Wandb {wandb.__version__}')"
             python -c "import torch; print(f'GPU: {torch.cuda.get_device_name(0)}')"
 
             # Create directories
-            mkdir -p datasets saved_models exp_outputs
+            mkdir -p datasets saved_models exp_outputs logs/wandb
 
             # ============================================================
             # xGCD EXPERIMENT: CIFAR-10 (explainable GCD in concept space)
@@ -59,8 +63,13 @@ spec:
 
             DATASET="cifar10"
             EXP_NAME="v1"
-            CBL_SAVE_DIR="/data/GPC/cbl_outputs"          # must match config.cbl_save_dir
+            CBL_SAVE_DIR="/data/xGPC-VMF/cbl_outputs"          # must match config.cbl_save_dir
             CBL_DIR="$CBL_SAVE_DIR/${DATASET}_cbl_${EXP_NAME}"
+
+            # Weights & Biases (WANDB_API_KEY is set in the container env: block below)
+            WANDB_PROJECT="xGCD-vMF"
+            WANDB_ENTITY="ifrat-ikhtear-university-of-south-dakota"
+            export WANDB_DIR="logs"          # -> run data under logs/wandb/
 
             # Set SMOKE=1 in the job to do a fast 2-epoch integration run first.
             SMOKE="${SMOKE:-0}"
@@ -91,7 +100,10 @@ spec:
                     --exp_name "$EXP_NAME" \
                     --cbl_epochs "$STAGE1_EPOCHS" \
                     --confidence_threshold "$CONF_THR" \
-                    --num_hidden 1
+                    --num_hidden 1 \
+                    --use_wandb \
+                    --wandb_project "$WANDB_PROJECT" \
+                    --wandb_entity "$WANDB_ENTITY"
             fi
 
             # Guard: Stage 2 needs the Stage-1 artifacts.
@@ -111,16 +123,32 @@ spec:
                 --warmup_epochs "$WARMUP" \
                 --confidence_threshold "$CONF_THR" \
                 --exp_name "xgcd_${EXP_NAME}" \
-                --eval_funcs v2
+                --eval_funcs v2 \
+                --use_wandb \
+                --wandb_project "$WANDB_PROJECT" \
+                --wandb_entity "$WANDB_ENTITY"
 
             echo ""
             echo "=========================================="
             echo "xGCD PIPELINE COMPLETED!"
             echo "  Known classes: 5, Novel classes: 5 (K=10 fixed)"
             echo "  Stage-1 CBL: $CBL_DIR"
-            echo "  Stage-2 logs/ckpts: /data/GPC/exp_outputs/"
+            echo "  Stage-2 logs/ckpts: /data/xGPC-VMF/exp_outputs/"
             echo "=========================================="
             ls -la exp_outputs/ 2>/dev/null || echo "  No experiment outputs found"
+
+            # ------------------------------------------------------------
+            # Sync any offline wandb runs (no-op when runs logged online)
+            # ------------------------------------------------------------
+            if [ -d "logs/wandb" ]; then
+                for run_dir in logs/wandb/offline-run-*; do
+                    [ -d "$run_dir" ] || continue
+                    echo "Syncing offline wandb run: $run_dir"
+                    wandb sync "$run_dir" --project "$WANDB_PROJECT" --entity "$WANDB_ENTITY" \
+                        || echo "Warning: failed to sync $run_dir"
+                done
+            fi
+            echo "View results: https://wandb.ai/$WANDB_ENTITY/$WANDB_PROJECT"
             echo "Job finished!"
 
         volumeMounts:
@@ -129,6 +157,8 @@ spec:
         - name: dshm
           mountPath: /dev/shm
         resources:
+          # Bump nvidia.com/rtxa6000 to 2+ for multi-GPU; the code auto-uses DataParallel
+          # across all GPUs the pod is granted. Keep requests == limits.
           requests:
             memory: "32Gi"
             cpu: "4"
@@ -137,6 +167,9 @@ spec:
             memory: "32Gi"
             cpu: "4"
             nvidia.com/rtxa6000: 1
+        env:
+        - name: WANDB_API_KEY
+          value: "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"
       volumes:
       - name: data-storage
         persistentVolumeClaim:

@@ -104,6 +104,18 @@ def e_step(acts, labels, mask_lab, mu, kappa, pi):
     return r
 
 
+def log_likelihood(acts, mu, kappa, pi):
+    """Total mixture log-likelihood sum_i log sum_k pi_k f_vMF(c_i|mu_k,kappa_k).
+
+    Same logits as `e_step` (before label-pinning); used to track EM convergence and to
+    catch non-finite values (a sign of kappa blow-up or a degenerate Bessel term)."""
+    C = acts.shape[1]
+    log_c = log_vmf_norm_const(kappa, C)
+    logits = kappa.unsqueeze(0) * (acts @ mu.t()) \
+        + log_c.unsqueeze(0) + torch.log(pi.clamp(min=_TINY)).unsqueeze(0)
+    return float(torch.logsumexp(logits, dim=1).sum())
+
+
 def m_step(acts, r, K_l, known_mu, kappa_max=1e5):
     """Closed-form vMF M-step (draft Eq. 16). Known mu held fixed; novel mu updated."""
     C = acts.shape[1]
@@ -142,15 +154,78 @@ def fit(acts, labels, mask_lab, K_l, K_n, n_iters=10, init_kappa=10.0,
     pi = torch.full((K,), 1.0 / K, device=acts.device, dtype=acts.dtype)
 
     r = None
+    loglik_trace = []
     for _ in range(n_iters):
         r = e_step(acts, labels, mask_lab, mu, kappa, pi)
         mu, kappa, pi = m_step(acts, r, K_l, known_mu, kappa_max)
+        loglik_trace.append(log_likelihood(acts, mu, kappa, pi))
 
     r = e_step(acts, labels, mask_lab, mu, kappa, pi)
     assign = r.argmax(dim=1)
     if mask_lab.any():
         assign[mask_lab] = labels[mask_lab].long()
-    return {"mu": mu, "kappa": kappa, "pi": pi, "resp": r, "assign": assign}
+
+    # final per-component stats for diagnostics (no extra forward pass)
+    Nk = r.sum(dim=0)
+    rk_norm = (r.t() @ acts).norm(dim=1)
+    rbar = rk_norm / Nk.clamp(min=_TINY)
+    return {"mu": mu, "kappa": kappa, "pi": pi, "resp": r, "assign": assign,
+            "Nk": Nk, "rbar": rbar, "loglik_trace": loglik_trace}
+
+
+@torch.no_grad()
+def diagnostics(fit_result, K_l):
+    """Scalar health metrics for one fitted mixture — built to expose the failure modes
+    of this E-step: kappa blow-up, cluster/component collapse, empty novel components,
+    prototype merging, non-finite likelihood. Returns a flat {name: float} dict.
+
+    Keyed so known (0..K_l-1) and novel (K_l..K-1) components are tracked separately,
+    because they fail differently: known mus are pinned (only kappa/pi move), novel mus
+    are EM-fit and are the ones that collapse or go empty."""
+    mu, kappa, pi = fit_result["mu"], fit_result["kappa"], fit_result["pi"]
+    resp, assign = fit_result["resp"], fit_result["assign"]
+    Nk, rbar = fit_result["Nk"], fit_result["rbar"]
+    trace = fit_result["loglik_trace"]
+    K = mu.shape[0]
+
+    # hard-assignment occupancy
+    sizes = torch.bincount(assign, minlength=K).float()
+    # prototype separation: max/mean off-diagonal cosine (→1 means two prototypes merged)
+    cos = mu @ mu.t()
+    off = cos - torch.eye(K, device=cos.device) * 2.0
+    # soft-assignment confidence: per-sample responsibility entropy (low = confident)
+    ent = -(resp.clamp(min=_TINY) * resp.clamp(min=_TINY).log()).sum(dim=1)
+
+    def _f(x):
+        return float(x)
+
+    d = {
+        # concentration kappa (clamped at kappa_max in estimate_kappa; watch the max)
+        "vmf/kappa_min": _f(kappa.min()), "vmf/kappa_max": _f(kappa.max()),
+        "vmf/kappa_mean": _f(kappa.mean()),
+        "vmf/kappa_known_mean": _f(kappa[:K_l].mean()),
+        "vmf/kappa_novel_mean": _f(kappa[K_l:].mean()) if K > K_l else 0.0,
+        # mean resultant length R-bar drives kappa; R-bar→1 ⇒ kappa explodes
+        "vmf/rbar_max": _f(rbar.max()), "vmf/rbar_mean": _f(rbar.mean()),
+        # mixing weights / balance
+        "vmf/pi_min": _f(pi.min()), "vmf/pi_max": _f(pi.max()),
+        "vmf/pi_entropy": _f(-(pi.clamp(min=_TINY) * pi.clamp(min=_TINY).log()).sum()),
+        # component occupancy (empty = collapsed/dead component)
+        "vmf/empty_components": _f((Nk < 0.5).sum()),
+        "vmf/empty_novel_components": _f((Nk[K_l:] < 0.5).sum()) if K > K_l else 0.0,
+        "vmf/cluster_size_min": _f(sizes.min()), "vmf/cluster_size_max": _f(sizes.max()),
+        # prototype collapse detector
+        "vmf/proto_offdiag_cos_max": _f(off.max()), "vmf/proto_offdiag_cos_mean": _f(cos.mean()),
+        # soft-assignment confidence
+        "vmf/resp_entropy_mean": _f(ent.mean()),
+        # EM convergence / numeric health
+        "vmf/loglik_final": trace[-1] if trace else 0.0,
+        "vmf/loglik_delta": (trace[-1] - trace[0]) if len(trace) > 1 else 0.0,
+        "vmf/loglik_finite": 1.0 if (trace and np.isfinite(trace[-1])) else 0.0,
+        "vmf/kappa_finite": 1.0 if bool(torch.isfinite(kappa).all()) else 0.0,
+        "vmf/mu_finite": 1.0 if bool(torch.isfinite(mu).all()) else 0.0,
+    }
+    return d
 
 
 @torch.no_grad()

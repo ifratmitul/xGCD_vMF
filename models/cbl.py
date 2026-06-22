@@ -42,3 +42,21 @@ class ConceptLayer(nn.Module):
         model = cls(meta["in_features"], meta["out_features"], num_hidden=meta["num_hidden"])
         model.load_state_dict(torch.load(os.path.join(load_dir, "cbl.pt"), map_location=device))
         return model.to(device)
+
+
+class ConceptModel(nn.Module):
+    """backbone + CBL as one module: image batch -> concept logits [B, C].
+
+    Combining them lets `nn.DataParallel` wrap a single module (one scatter/gather per
+    forward). Sigmoid / L2-normalisation are applied by the caller on the gathered output,
+    so all loss math stays on the full batch on the primary device. The sub-modules are
+    kept as attributes (`.backbone`, `.cbl`) so the dual-LR optimizer and checkpointing can
+    reference the original parameters directly, with or without the DataParallel wrapper."""
+
+    def __init__(self, backbone, cbl):
+        super().__init__()
+        self.backbone = backbone
+        self.cbl = cbl
+
+    def forward(self, x):
+        return self.cbl(self.backbone(x))   # logits [B, C]

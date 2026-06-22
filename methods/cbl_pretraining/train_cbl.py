@@ -19,6 +19,7 @@ import argparse
 import datetime
 import json
 import os
+import random
 
 import numpy as np
 import torch
@@ -28,11 +29,14 @@ from models.backbone import ViTBackbone
 from models.cbl import ConceptLayer
 from data.cifar import CustomCIFAR10
 from project_utils.feature_utils import extract_features
+from project_utils.gpu_utils import maybe_data_parallel
 from data.concept_annotations import (
     load_concepts, filter_concepts_by_count, build_concept_matrix,
     save_concepts, topk_concepts,
 )
 from project_utils.concept_loss import get_cbl_loss
+from project_utils.diagnostics import concept_health, grad_norm
+from project_utils.wandb_utils import add_wandb_args, init_wandb, wandb_log, wandb_finish
 from config import (
     cifar_10_root, dino_pretrain_path, concept_set_paths, annotation_dir,
     concept_files_dir, cbl_save_dir,
@@ -78,11 +82,17 @@ def train_cbl(cbl, train_feats, train_oi, val_feats, val_oi, loss_fn, args, devi
     best_val, best_state = float('inf'), None
     for epoch in range(args.cbl_epochs):
         cbl.train()
-        tot = 0.0
+        tot, gn_tot = 0.0, 0.0
         for feat, oi in train_loader:
             feat, oi = feat.to(device), oi.to(device)
             loss = loss_fn(cbl(feat), oi)
-            opt.zero_grad(); loss.backward(); opt.step()
+            if not torch.isfinite(loss):                # fail-fast: stop so the cause is found
+                raise RuntimeError(
+                    f"[Stage1 epoch {epoch}] non-finite CBL loss = {loss.item()}. "
+                    f"Stopping instead of skipping — investigate (pos_weight / inputs / lr).")
+            opt.zero_grad(); loss.backward()
+            gn_tot += grad_norm(list(cbl.parameters()))
+            opt.step()
             tot += loss.item()
         if sched is not None:
             sched.step()
@@ -91,9 +101,17 @@ def train_cbl(cbl, train_feats, train_oi, val_feats, val_oi, loss_fn, args, devi
         with torch.no_grad():
             val_logits = cbl(val_feats_d)
             val_loss = loss_fn(val_logits, val_oi_d).item()
+            health = concept_health(torch.sigmoid(val_logits))   # collapse/saturation on val
         mapsc = per_concept_map(val_logits.cpu(), val_oi)
+        cur_lr = opt.param_groups[0]['lr']
         print(f"Epoch {epoch:3d} | train_bce {tot/len(train_loader):.4f} | "
-              f"val_bce {val_loss:.4f} | val_mAP {mapsc:.4f}")
+              f"val_bce {val_loss:.4f} | val_mAP {mapsc:.4f} | "
+              f"density {health['concept/density_gt0.5']:.1f} | grad_norm {gn_tot/max(1,len(train_loader)):.2f}")
+        log_dict = {"stage1/train_bce": tot / len(train_loader), "stage1/val_bce": val_loss,
+                    "stage1/val_mAP": mapsc, "stage1/lr": cur_lr,
+                    "stage1/grad_norm_cbl": gn_tot / max(1, len(train_loader))}
+        log_dict.update(health)
+        wandb_log(args, log_dict, step=epoch)
         if val_loss < best_val:
             best_val = val_loss
             best_state = {k: v.detach().cpu().clone() for k, v in cbl.state_dict().items()}
@@ -150,15 +168,18 @@ def main():
     p.add_argument('--num_workers', type=int, default=4)
     p.add_argument('--image_size', type=int, default=224)
     p.add_argument('--crop_pct', type=float, default=0.875)
-    p.add_argument('--seed', type=int, default=0)
+    p.add_argument('--seed', type=int, default=42)
     p.add_argument('--exp_name', type=str, default=None,
                    help='If set, output dir is <cbl_save_dir>/<dataset>_cbl_<exp_name> (deterministic, '
                         'so Stage 2 can reference it). Otherwise a timestamp is used.')
     p.add_argument('--device', type=str, default='cuda' if torch.cuda.is_available() else 'cpu')
+    add_wandb_args(p)
     args = p.parse_args()
 
-    torch.manual_seed(args.seed)
+    random.seed(args.seed)
     np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    torch.cuda.manual_seed_all(args.seed)
     device = args.device
     print(args)
 
@@ -167,6 +188,7 @@ def main():
     os.makedirs(save_dir, exist_ok=True)
     with open(os.path.join(save_dir, 'args.txt'), 'w') as f:
         json.dump(vars(args), f, indent=2)
+    init_wandb(args, run_name=f"stage1_cbl_{tag}")
 
     transform = ViTBackbone.eval_transform(args.image_size, args.crop_pct)
     train_set = CustomCIFAR10(root=cifar_10_root, transform=transform, train=True, download=True)
@@ -180,8 +202,11 @@ def main():
                               num_workers=args.num_workers)
     test_loader = DataLoader(test_set, batch_size=args.batch_size, shuffle=False,
                              num_workers=args.num_workers)
-    train_feats, _, train_uq = extract_features(backbone, train_loader, device, desc="DINO feats [train]")
-    test_feats, test_labels, _ = extract_features(backbone, test_loader, device, desc="DINO feats [val]")
+    # DataParallel only the (frozen) extractor — multi-GPU speeds the one-time DINO pass;
+    # the CBL then trains on the cached feature tensors (single device, tiny).
+    extractor = maybe_data_parallel(backbone)
+    train_feats, _, train_uq = extract_features(extractor, train_loader, device, desc="DINO feats [train]")
+    test_feats, test_labels, _ = extract_features(extractor, test_loader, device, desc="DINO feats [val]")
     # Full dataset (no subsample) -> torchvision order == uq_idx == annotation idx
     assert torch.equal(train_uq, torch.arange(n_train)), \
         "train uq_idxs are not 0..N-1 in order; annotation alignment would be wrong"
@@ -221,6 +246,8 @@ def main():
     with open(os.path.join(concept_files_dir, f"{args.dataset_name}_classes.txt")) as f:
         class_names = [c for c in f.read().split("\n") if c.strip()]
     sanity_report(cbl, test_feats, test_labels, test_oi, concepts, class_names, device)
+    wandb_log(args, {"stage1/concept_dim_C": C})
+    wandb_finish(args)
 
 
 if __name__ == "__main__":

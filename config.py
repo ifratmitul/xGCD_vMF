@@ -1,21 +1,21 @@
 # -----------------
 # DATASET ROOTS
 # -----------------
-cifar_10_root = '/data/GPC/datasets/cifar10'
-cifar_100_root = '/data/GPC/datasets/cifar100'
-cub_root = '/data/GPC/datasets/cub/'
-aircraft_root = '/data/GPC/datasets/fgvc-aircraft-2013b'
+cifar_10_root = '/data/xGPC-VMF/datasets/cifar10'
+cifar_100_root = '/data/xGPC-VMF/datasets/cifar100'
+cub_root = '/data/xGPC-VMF/datasets/cub/'
+aircraft_root = '/data/xGPC-VMF/datasets/fgvc-aircraft-2013b'
 
-inat_mini_root = '/data/GPC/datasets/inat/'
-domainnet_root = '/data/GPC/datasets/domainnet/'
-color_symbol_root = '/data/GPC/datasets/color_symbol/'
+inat_mini_root = '/data/xGPC-VMF/datasets/inat/'
+domainnet_root = '/data/xGPC-VMF/datasets/domainnet/'
+color_symbol_root = '/data/xGPC-VMF/datasets/color_symbol/'
 
 # not supported yet
-herbarium_dataroot = '/data/GPC/datasets/herbarium_19/'
-imagenet_root = '/data/GPC/datasets/imagenet'
+herbarium_dataroot = '/data/xGPC-VMF/datasets/herbarium_19/'
+imagenet_root = '/data/xGPC-VMF/datasets/imagenet'
 
 # OSR Split dir
-osr_split_dir = '/data/GPC/data/ssb_splits/'
+osr_split_dir = '/data/xGPC-VMF/data/ssb_splits/'
 
 # -----------------
 # OTHER PATHS
@@ -24,9 +24,9 @@ osr_split_dir = '/data/GPC/data/ssb_splits/'
 # Default location: ~/.cache/torch/hub/checkpoints/dino_vitbase16_pretrain.pth
 dino_pretrain_path = None  # Set to None to use torch hub auto-download
 
-mae_inat_pretrain_path = '/data/GPC/pretrained/mae_inat_checkpoint.pth'
-feature_extract_dir = '/data/GPC/ext_features'     # Extract features to this directory
-exp_root = '/data/GPC/exp_outputs/'                # All logs and checkpoints will be saved here
+mae_inat_pretrain_path = '/data/xGPC-VMF/pretrained/mae_inat_checkpoint.pth'
+feature_extract_dir = '/data/xGPC-VMF/ext_features'     # Extract features to this directory
+exp_root = '/data/xGPC-VMF/exp_outputs/'                # All logs and checkpoints will be saved here
 
 # -----------------
 # xGCD: CONCEPTS / CBL (Stage 1)
@@ -42,7 +42,7 @@ concept_set_paths = {
     'cub': 'data/concept_files/cub_filtered.txt',
 }
 # Where Stage-1 CBL checkpoints (cbl.pt) + concepts.txt are written
-cbl_save_dir = '/data/GPC/cbl_outputs'
+cbl_save_dir = '/data/xGPC-VMF/cbl_outputs'
 
 
 # -----------------
@@ -98,7 +98,7 @@ _C.DATASETS = CN()
 # List of the dataset names for training, as present in paths_catalog.py
 _C.DATASETS.NAMES = ('market1501')
 # Root PATH to the dataset
-_C.DATASETS.DATA_PATH = '/data/GPC/datasets/'
+_C.DATASETS.DATA_PATH = '/data/xGPC-VMF/datasets/'
 # PATH to train set
 _C.DATASETS.TRAIN_PATH = 'bounding_box_train'
 # PATH to query set
